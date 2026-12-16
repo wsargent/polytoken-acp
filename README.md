@@ -56,6 +56,13 @@ Add the following to `~/.paseo/config.json`:
 
 Then launch Paseo, select "Polytoken" as the provider, and start a session.
 
+For Paseo clients that support ACP permission choosers but do not advertise
+native form elicitation, set `POLYTOKEN_ACP_PASEO_CHOOSER=1` in the adapter's
+environment. A single question with two or more choices appears with labeled
+choices and a Cancel action. The selected option returns to the pending
+Polytoken tool call. Multi-select, free-text, and batched questions still use
+the native elicitation or extension path and its text fallback.
+
 ## How It Works
 
 1. **Paseo spawns `polytoken-acp`** as a subprocess and communicates over stdio using JSON-RPC (ACP).

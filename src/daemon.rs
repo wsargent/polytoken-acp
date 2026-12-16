@@ -148,7 +148,11 @@ impl DaemonHandle {
         // has had a chance to overwrite it. This happens when polytoken-acp
         // restarts (e.g. Paseo bounce) and resumes a session whose daemon was
         // killed or orphaned, leaving a stale startup.json behind.
-        let startup_path = sessions_dir.join(&session_id).join("startup.json");
+        // Polytoken 0.10.3 appends the session store schema version.
+        let startup_path = sessions_dir
+            .with_file_name("sessions-acp-v1")
+            .join(&session_id)
+            .join("startup.json");
         if startup_path.exists() {
             if let Err(e) = std::fs::remove_file(&startup_path) {
                 warn!(path = ?startup_path, error = %e, "Failed to remove stale startup.json");
@@ -161,6 +165,8 @@ impl DaemonHandle {
 
         let mut cmd = Command::new("polytoken");
         cmd.arg("daemon")
+            .arg("--harness-type")
+            .arg("acp")
             .arg("--project-dir")
             .arg(cwd)
             .arg("--credential-file")
@@ -186,6 +192,7 @@ impl DaemonHandle {
         }
 
         let mut child = cmd
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -224,36 +231,22 @@ impl DaemonHandle {
             });
         }
 
-        // Poll startup.json until state == "ready"
-        let timeout_result =
-            tokio::time::timeout(STARTUP_TIMEOUT, poll_startup(&startup_path)).await;
-
-        let port = match timeout_result {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                let _ = child.kill().await;
-                return Err(e);
+        let port = tokio::select! {
+            status = child.wait() => {
+                let status = status.context("Failed to wait for Polytoken daemon startup")?;
+                bail!("Polytoken daemon exited during startup with status: {status}. Check logs at {log_dir:?}");
             }
-            Err(_) => {
-                // Check if the process is still alive
-                match child.try_wait() {
-                    Ok(Some(status)) => bail!(
-                        "Polytoken daemon exited during startup with status: {}. Check logs at {:?}",
-                        status,
-                        log_dir
-                    ),
-                    Ok(None) => {
+            ready = tokio::time::timeout(STARTUP_TIMEOUT, poll_startup(&startup_path)) => {
+                match ready {
+                    Ok(Ok(port)) => port,
+                    Ok(Err(error)) => {
                         let _ = child.kill().await;
-                        bail!(
-                            "Polytoken daemon failed to become ready within {} seconds. Check logs at {:?}",
-                            STARTUP_TIMEOUT.as_secs(),
-                            log_dir
-                        );
+                        return Err(error);
                     }
-                    Err(e) => bail!(
-                        "Daemon startup timed out and process status check failed: {}",
-                        e
-                    ),
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        bail!("Polytoken daemon failed to become ready within {} seconds. Check logs at {log_dir:?}", STARTUP_TIMEOUT.as_secs());
+                    }
                 }
             }
         };

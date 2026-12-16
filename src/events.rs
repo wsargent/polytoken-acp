@@ -9,6 +9,22 @@ use agent_client_protocol::schema::v1 as acp;
 // Daemon event types (from GET /events SSE stream)
 // ---------------------------------------------------------------------------
 
+// Newer daemons send a tagged display object. Keep the plain text preview
+// for structured results without text we can forward.
+fn deserialize_tool_result_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => Some(text),
+        value => value["text"]
+            .as_str()
+            .or_else(|| value["image"]["text_fallback"].as_str())
+            .map(str::to_owned),
+    })
+}
+
 /// The SSE envelope wrapping each event.
 ///
 /// Each SSE `data:` line from the daemon looks like:
@@ -84,7 +100,7 @@ pub enum DaemonEvent {
         call_id: String,
         #[serde(default)]
         content: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_tool_result_text")]
         content_full: Option<String>,
         #[serde(default)]
         is_error: Option<bool>,
@@ -2204,6 +2220,36 @@ mod tests {
                 assert_eq!(u.fields.status, Some(acp::ToolCallStatus::Completed));
             }
             _ => panic!("Expected ToolCallUpdate"),
+        }
+    }
+
+    #[test]
+    fn test_translate_structured_tool_result() {
+        for (display, expected) in [
+            (serde_json::json!({"text": "full output"}), "full output"),
+            (serde_json::json!({"blocks": []}), "preview"),
+        ] {
+            let event: DaemonEvent = serde_json::from_value(serde_json::json!({
+                "type": "tool_result",
+                "prompt_id": "abc",
+                "call_id": "call_1",
+                "content": "preview",
+                "content_full": display,
+                "is_error": false,
+            }))
+            .unwrap();
+            let EventTranslation::Update(acp::SessionUpdate::ToolCallUpdate(update)) =
+                translate_event(&event)
+            else {
+                panic!("expected a tool call update");
+            };
+            assert_eq!(update.fields.status, Some(acp::ToolCallStatus::Completed));
+            assert!(
+                serde_json::to_value(update)
+                    .unwrap()
+                    .to_string()
+                    .contains(expected)
+            );
         }
     }
 
