@@ -326,13 +326,15 @@ pub async fn run() {
             },
             on_receive_notification!(),
         )
-        // Fallback: respond to any unhandled message with an error
+        // Route replies to outbound requests, including permission prompts.
+        // Only unhandled requests and notifications receive the fallback error.
         .on_receive_dispatch(
-            async move |message: Dispatch, cx| {
-                message.respond_with_error(
+            async move |message: Dispatch, cx| match message {
+                Dispatch::Response(result, router) => router.respond_with_result(result),
+                message => message.respond_with_error(
                     agent_client_protocol::util::internal_error("unhandled message"),
                     cx,
-                )
+                ),
             },
             on_receive_dispatch!(),
         )
@@ -2147,29 +2149,27 @@ async fn handle_set_session_config_option(
         .await;
 
     match resp {
-        Ok(r) if r.status().is_success() => {
-            info!(session_id = %session_id, label = %label, value = %value, "Config option set");
-
-            // Re-fetch daemon state and rebuild config options so the client
-            // receives the updated state (e.g. thought_level currentValue after
-            // a model change). Returning an empty vec causes Paseo to clobber
-            // its configOptions, losing the thought_level option and breaking
-            // subsequent setThinkingOption calls.
-            let updated_config_options = rebuild_config_options(&base_url, &bearer).await;
-
-            responder.respond(acp::SetSessionConfigOptionResponse::new(
-                updated_config_options,
-            ))
-        }
         Ok(r) => {
             let status = r.status();
-            let body = r.text().await.unwrap_or_default();
-            error!(status = %status, body = %body, label = %label, "Failed to set config option");
-            responder.respond_with_error(agent_client_protocol::Error::internal_error().data(
-                serde_json::json!({
-                    "error": format!("Failed to set {}", label),
-                    "detail": format!("POST {} returned status {}: {}", endpoint, status, body),
-                }),
+            if !status.is_success() {
+                let body = r.text().await.unwrap_or_default();
+                let already_selected = matches!(label, "model" | "thought_level")
+                    && status == reqwest::StatusCode::CONFLICT
+                    && serde_json::from_str::<serde_json::Value>(&body)
+                        .is_ok_and(|error| error["code"] == "no_change");
+                if !already_selected {
+                    error!(status = %status, body = %body, label = %label, "Failed to set config option");
+                    return responder.respond_with_error(
+                        agent_client_protocol::Error::internal_error().data(serde_json::json!({
+                            "error": format!("Failed to set {label}"),
+                            "detail": format!("POST {endpoint} returned status {status}: {body}"),
+                        })),
+                    );
+                }
+            }
+            let updated_config_options = rebuild_config_options(&base_url, &bearer).await;
+            responder.respond(acp::SetSessionConfigOptionResponse::new(
+                updated_config_options,
             ))
         }
         Err(e) => {
@@ -3163,6 +3163,82 @@ fn elicitation_content_to_answers(
     answers
 }
 
+/// Paseo recognizes multiple AllowOnce options as a choice prompt and leaves
+/// the choice with the user even when tool auto-accept is enabled.
+fn send_paseo_question_choice(
+    conn: &ConnectionTo<Client>,
+    interrogative_id: &str,
+    question: &events::AskUserQuestionItem,
+    session_id: &str,
+    base_url: &str,
+    bearer_token: &str,
+) {
+    let options = question
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            acp::PermissionOption::new(
+                index.to_string(),
+                option.label.clone(),
+                acp::PermissionOptionKind::AllowOnce,
+            )
+        })
+        .chain(std::iter::once(acp::PermissionOption::new(
+            "cancel",
+            "Cancel",
+            acp::PermissionOptionKind::RejectOnce,
+        )))
+        .collect();
+    let mut fields = acp::ToolCallUpdateFields::new()
+        .title(question.question.clone())
+        .status(acp::ToolCallStatus::Pending);
+    if let Some(context) = &question.context {
+        let block: acp::ContentBlock = context.clone().into();
+        fields = fields.content(vec![acp::ToolCallContent::from(block)]);
+    }
+    let tool_call = acp::ToolCallUpdate::new(interrogative_id.to_string(), fields);
+    let request = acp::RequestPermissionRequest::new(
+        acp::SessionId::new(session_id.to_string()),
+        tool_call,
+        options,
+    );
+
+    let question = question.clone();
+    let interrogative_id = interrogative_id.to_string();
+    let base_url = base_url.to_string();
+    let bearer_token = bearer_token.to_string();
+    conn.send_request(request)
+        .on_receiving_result(async move |result| {
+            let selected = result
+                .ok()
+                .and_then(|response| match response.outcome {
+                    acp::RequestPermissionOutcome::Selected(choice) => {
+                        choice.option_id.0.parse::<usize>().ok()
+                    }
+                    _ => None,
+                })
+                .and_then(|index| question.options.get(index));
+
+            let outcome = if let Some(option) = selected {
+                let answer = serde_json::json!({
+                    "question_id": question.id,
+                    "selected_option_ids": [option.id],
+                    "free_text": null,
+                });
+                respond_ask_user_question(&base_url, &bearer_token, &interrogative_id, &[answer])
+                    .await
+            } else {
+                cancel_interrogative(&base_url, &bearer_token, &interrogative_id).await
+            };
+            if let Err(error) = outcome {
+                warn!(%error, "Failed to relay Paseo question choice to Polytoken");
+            }
+            Ok(())
+        })
+        .expect("could not register Paseo choice response handler");
+}
+
 /// Forward an ask_user_question to the ACP client via ext_method and relay answers.
 ///
 /// If the client doesn't support the `_polytoken/ask_user_question` ext method
@@ -3211,6 +3287,22 @@ async fn handle_ask_user_question(
             bearer_token,
         )
         .await;
+        return;
+    }
+
+    if std::env::var("POLYTOKEN_ACP_PASEO_CHOOSER").as_deref() == Ok("1")
+        && let [question] = payload.questions.as_slice()
+        && question.mode == events::AskUserQuestionMode::SingleSelect
+        && question.options.len() >= 2
+    {
+        send_paseo_question_choice(
+            conn,
+            interrogative_id,
+            question,
+            session_id,
+            base_url,
+            bearer_token,
+        );
         return;
     }
 

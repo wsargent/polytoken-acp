@@ -158,8 +158,16 @@ impl AcpClient {
         }
     }
 
-    async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+    async fn close(self) {
+        let Self {
+            stdin, mut child, ..
+        } = self;
+        drop(stdin);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("adapter did not exit after stdin closed")
+            .expect("failed to wait for adapter");
+        assert!(status.success(), "adapter exited with {status}");
     }
 }
 
@@ -227,7 +235,7 @@ async fn test_initialize_capabilities() {
         "_meta must advertise system_reminder extension"
     );
 
-    client.kill().await;
+    client.close().await;
 }
 
 /// Check if the `polytoken` binary is available on PATH.
@@ -352,7 +360,7 @@ async fn test_session_new() {
 
     eprintln!("session/new returned {} models", options.len());
 
-    client.kill().await;
+    client.close().await;
 }
 
 /// session/resume on a known session ID should return modes and config_options.
@@ -440,7 +448,7 @@ async fn test_session_resume() {
         }
     }
 
-    client.kill().await;
+    client.close().await;
 }
 
 /// session/set_config_option with model should switch the model.
@@ -511,7 +519,7 @@ async fn test_set_config_option() {
     // If we get here without panic, the config option was accepted.
     eprintln!("session/set_config_option accepted model={model_value}");
 
-    client.kill().await;
+    client.close().await;
 }
 
 /// Verify that the models returned by `session/new` configOptions match the
@@ -646,7 +654,7 @@ async fn test_models_match_cli() {
 
     eprintln!("All ACP models are present in CLI output");
 
-    client.kill().await;
+    client.close().await;
 }
 
 /// session/close should terminate the session's daemon.
@@ -705,10 +713,10 @@ async fn test_session_close() {
 
     eprintln!("Second close on same session succeeded (idempotent)");
 
-    client.kill().await;
+    client.close().await;
 }
 
-/// session/set_session_mode with a permission mode should switch the monitor.
+/// session/set_mode with a permission mode should switch the monitor.
 ///
 /// Flow: initialize → authenticate → session/new → set_session_mode("bypass")
 ///
@@ -749,7 +757,7 @@ async fn test_set_permissions_mode() {
     // Set permissions to bypass via set_session_mode
     let _result = client
         .request(
-            "session/set_session_mode",
+            "session/set_mode",
             json!({
                 "sessionId": &session_id,
                 "modeId": "bypass",
@@ -758,9 +766,9 @@ async fn test_set_permissions_mode() {
         .await;
 
     // If we get here without panic, the mode was accepted.
-    eprintln!("session/set_session_mode accepted mode=bypass");
+    eprintln!("session/set_mode accepted mode=bypass");
 
-    client.kill().await;
+    client.close().await;
 }
 
 /// session/load on a known session ID should return modes, config_options,
@@ -803,6 +811,18 @@ async fn test_session_load() {
         .to_string();
 
     eprintln!("Created session {session_id}, closing before load...");
+
+    // Polytoken only persists resumable history after a completed turn.
+    let turn = client
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": &session_id,
+                "prompt": [{"type": "text", "text": "Reply exactly RESUME_FIXTURE. Do not call tools."}]
+            }),
+        )
+        .await;
+    assert_eq!(turn["stopReason"], "end_turn");
 
     // Close it so we can load it fresh
     let _ = client
@@ -852,12 +872,20 @@ async fn test_session_load() {
         eprintln!("session/load returned {} config options", opts.len());
     }
 
-    // We should have received at least some notifications (history replay or
-    // session_info_update, available_commands_update, Plan)
+    assert!(
+        notifications.iter().any(|message| {
+            let update = &message["params"]["update"];
+            update["sessionUpdate"] == "user_message_chunk"
+                && update["content"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("RESUME_FIXTURE"))
+        }),
+        "session/load did not replay the saved user message"
+    );
     eprintln!(
         "session/load sent {} notifications before response",
         notifications.len()
     );
 
-    client.kill().await;
+    client.close().await;
 }
